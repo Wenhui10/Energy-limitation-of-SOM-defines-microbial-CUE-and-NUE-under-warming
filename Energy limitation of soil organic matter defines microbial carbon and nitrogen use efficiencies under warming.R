@@ -13,7 +13,10 @@ library(ggplot2)
 library(ggpubr)
 library(ggh4x)
 library(scales)
-
+library(tidyverse)
+library(openxlsx)
+library(patchwork)
+library(ggrepel)
 # FIG1
 setwd("D:/R code/N+W")
 getwd()
@@ -133,7 +136,7 @@ format_p_value <- function(p) {
 }
 
 # Create plot
-p2AB <- ggplot(data = mydata1, aes(x = Nadd, y = value, fill = Warming)) +
+p2A <- ggplot(data = mydata1, aes(x = Nadd, y = value, fill = Warming)) +
   geom_bar(
     stat = "summary",
     fun = "mean",
@@ -209,9 +212,10 @@ p2AB <- ggplot(data = mydata1, aes(x = Nadd, y = value, fill = Warming)) +
     panel.border = element_rect(color = "black", fill = NA, linewidth = 0.5)
   )
 
-p2AB
+p2A
 
-###################
+# ==============================================================================
+# FIG 2B###################
 data <- data1 %>% dplyr::select(1:4, "Enthalpy[SOM]", "Enthalpy[oPOM]", "Enthalpy[MAOM]",
                                 "Ea[SOM]", "Ea[oPOM]", "Ea[MAOM]")
 
@@ -306,7 +310,350 @@ p_quad <- ggplot(df_summary,
 
 print(p_quad)
 
+# ==============================================================================
+# FIG 2C: PCA biplot of the three indicator classes + two-way ANOVA decomposition
+# ==============================================================================
 
+# ------------------------------------------------------------------------------
+# 1. Read data
+# ------------------------------------------------------------------------------
+data <- data1
+
+# ------------------------------------------------------------------------------
+class_list <- list("Resource imbalance" = c("TER", "CN.imbalance"))
+
+# ------------------------------------------------------------------------------
+# 3. PCA function: biplot (p_biplot style) + two-way ANOVA decomposition
+# ------------------------------------------------------------------------------
+plot_pca_axis <- function(df, vars, axis_name) {
+  
+  sub_mat <- df[, vars, drop = FALSE]
+  
+  # ---- PCA ----
+  pca <- prcomp(scale(sub_mat), center = FALSE)
+  var_explained <- round(summary(pca)$importance[2, 1:2] * 100, 1)
+  
+  # ---- Sample scores ----
+  scores <- as.data.frame(pca$x[, 1:2])
+  scores$Warming <- factor(df$Warming)
+  scores$Nadd    <- factor(df$Nadd)
+  scores$group   <- df$group
+  
+  # ---- Group centroids (Warming x Nadd) ----
+  centroid <- scores %>%
+    group_by(Warming, Nadd) %>%
+    summarise(PC1_mean = mean(PC1), PC2_mean = mean(PC2), .groups = "drop")
+  
+  # ---- Two-way ANOVA ----
+  aov_res <- summary(aov(PC1 ~ Warming * Nadd, data = scores))[[1]]
+  
+  get_row <- function(tab, term) {
+    rn <- trimws(rownames(tab))
+    i  <- which(rn == term)
+    if (length(i) != 1) {
+      stop("Term not found: ", term, "; available rows: ", paste(rn, collapse = ", "))
+    }
+    i
+  }
+  
+  i_w  <- get_row(aov_res, "Warming")
+  i_n  <- get_row(aov_res, "Nadd")
+  i_wn <- get_row(aov_res, "Warming:Nadd")
+  
+  p_w  <- aov_res$`Pr(>F)`[i_w]
+  p_n  <- aov_res$`Pr(>F)`[i_n]
+  p_wn <- aov_res$`Pr(>F)`[i_wn]
+  
+  # ---- Format p values ----
+  fmt_p <- function(p) {
+    if (is.na(p)) return("")
+    if (p < 0.001) return("< 0.001")
+    sprintf("%.3f", p)
+  }
+  get_star <- function(p) {
+    if (is.na(p)) return("")
+    if (p < 0.001) return("***")
+    if (p < 0.01)  return("**")
+    if (p < 0.05)  return("*")
+    ""
+  }
+  
+  annot_text <- paste0(
+    "Warming: p = ", fmt_p(p_w), get_star(p_w), "\n",
+    "Nadd: p = ",    fmt_p(p_n), get_star(p_n),
+    if (!is.na(p_wn)) {
+      paste0("\nWarming x Nadd: p = ", fmt_p(p_wn), get_star(p_wn))
+    } else ""
+  )
+  
+  # ---- Loading vectors ----
+  loadings <- as.data.frame(pca$rotation[, 1:2])
+  loadings$Variable <- rownames(loadings)
+  arrow_scale <- 2.8
+  loadings <- loadings %>%
+    mutate(PC1 = PC1 * arrow_scale, PC2 = PC2 * arrow_scale)
+  
+  # ---- Plot (p_biplot style) ----
+  p <- ggplot() +
+    # Sample points: semi-transparent
+    geom_point(data = scores,
+               aes(x = PC1, y = PC2, shape = Nadd, color = Warming),
+               size = 5, alpha = 0.05) +
+    # Group centroids: large points
+    geom_point(data = centroid,
+               aes(x = PC1_mean, y = PC2_mean, shape = Nadd, color = Warming),
+               size = 6, show.legend = FALSE) +
+    scale_color_manual(
+      values = c("Ambient" = "#62b1ff", "Warming" = "#ff6e6e"),
+      name = " "
+    ) +
+    scale_shape_manual(
+      values = c("N0" = 16, "N1" = 17),
+      labels = c("N0" = "Without N", "N1" = "With N")
+    ) +
+    # Zero lines
+    geom_hline(yintercept = 0, linetype = "dashed",
+               color = "grey60", linewidth = 0.3) +
+    geom_vline(xintercept = 0, linetype = "dashed",
+               color = "grey60", linewidth = 0.3) +
+    # Loading arrows: grey
+    geom_segment(data = loadings,
+                 aes(x = 0, y = 0, xend = PC1, yend = PC2),
+                 color = "grey",
+                 arrow = arrow(length = unit(0.18, "cm")),
+                 linewidth = 0.5) +
+    # Variable labels: repel to avoid overlap
+    geom_text_repel(data = loadings,
+                    aes(x = PC1, y = PC2, label = Variable),
+                    color = "black", size = 2,
+                    max.overlaps = 30, box.padding = 0.4) +
+    # ANOVA p-value annotation
+    annotate("label", x = -Inf, y = Inf, label = annot_text,
+             hjust = -0.05, vjust = 1.05,
+             size = 3, fill = "white", alpha = 0.8) +
+    labs(
+      title = paste0("RE of ", axis_name),
+      x = paste0("PC1 (", var_explained[1], "%)"),
+      y = paste0("PC2 (", var_explained[2], "%)")
+    ) +
+    theme_test(base_size = 11) +
+    theme(
+      plot.title = element_text(face = "bold", size = 10, hjust = 0.5),
+      panel.grid.minor = element_blank(),
+      legend.position = "bottom"
+    )
+  
+  # ---- Return PC1 with unified direction ----
+  pc1 <- pca$x[, 1]
+  if (cor(pc1, rowMeans(scale(sub_mat))) < 0) pc1 <- -pc1
+  
+  return(list(plot = p, pc1 = pc1))
+}
+
+res_imb <- plot_pca_axis(data, class_list[["Resource imbalance"]],
+                         "Resource imbalance")
+
+# ------------------------------------------------------------------------------
+# 5. Assemble FIG 2c
+# ------------------------------------------------------------------------------
+fig2C <- wrap_plots(res_imb$plot) & theme(legend.position = "bottom")
+
+print(fig2C)
+
+
+# ==============================================================================
+#Assemble FIG 2d
+# ==============================================================================
+library(openxlsx)
+library(ggplot2)
+library(dplyr)
+library(vegan)
+library(ggrepel)
+library(ggnewscale)
+library(patchwork)
+
+# ------------------------------------------------------------------------------
+data <- data1
+# ==============================================================================
+vars_E <- c(
+  "Enthalpy[SOM]", "Enthalpy[MAOM]", "Enthalpy[oPOM]",
+  "Ea[SOM]", "Ea[oPOM]", "Ea[MAOM]"
+)
+
+# [Explanatory driver X1]: carbon availability (C availability)
+vars_C <- c(
+  "oPOC", "MAOC", "SOCStab-OM./.Lab-OM", "TG-T50[SOM]", "BGB"
+)
+
+# [Explanatory driver X2]: resource stoichiometric imbalance (Resource imbalance)
+vars_imb <- c(
+  "TER", "CN.imbalance"
+)
+
+# Dynamic check: keep only variables present in the current dataset
+vars_E   <- intersect(vars_E, names(data))
+vars_C   <- intersect(vars_C, names(data))
+vars_imb <- intersect(vars_imb, names(data))
+all_num_vars <- c(vars_E, vars_C, vars_imb)
+
+cat(">>> Response variable E availability (", length(vars_E), "):\n", paste(vars_E, collapse = ", "), "\n")
+cat(">>> Driver C availability (", length(vars_C), "):\n", paste(vars_C, collapse = ", "), "\n")
+cat(">>> Driver Resource imbalance (", length(vars_imb), "):\n", paste(vars_imb, collapse = ", "), "\n")
+
+# Build working data frame and drop missing values
+df <- data.frame(
+  ID      = data$ID,
+  Nadd    = factor(data$Nadd),
+  Warming = factor(data$Warming),
+  data[, all_num_vars],
+  check.names = FALSE
+)
+df <- df[complete.cases(df), ]
+cat(">>> Final valid sample size n = ", nrow(df), "\n\n")
+
+# ==============================================================================
+# 3. Statistical core: RDA redundancy analysis (testing the driver hypothesis)
+# ==============================================================================
+# Standardized matrices
+Y     <- scale(df[, vars_E])
+X_C   <- scale(df[, vars_C])
+X_imb <- scale(df[, vars_imb])
+X_all <- as.data.frame(cbind(X_C, X_imb))
+
+# Build the driver model: E availability ~ C availability + Resource imbalance
+rda_model <- rda(Y ~ ., data = X_all)
+
+# Overall explained variance (Adjusted R2)
+r2_adj <- RsquareAdj(rda_model)
+cat("--------------------------------------------------\n")
+cat("RDA overall adjusted R2: ", round(r2_adj$adj.r.squared * 100, 2), "%\n")
+
+# Global permutation test (whether the overall model is significant)
+anova_global <- anova.cca(rda_model, permutations = 999)
+print(anova_global)
+
+# Marginal effect test (independent significance of each driver)
+anova_terms <- anova.cca(rda_model, by = "margin", permutations = 999)
+cat("\nIndependent effects and significance of each driver (by margin):\n")
+print(anova_terms)
+cat("--------------------------------------------------\n\n")
+
+# ==============================================================================
+# 4. Variance partitioning (separating the contributions of C and Imbalance)
+# ==============================================================================
+# Total and individual explained variance
+r2_both <- RsquareAdj(rda_model)$adj.r.squared
+r2_c    <- RsquareAdj(rda(Y ~ ., data = as.data.frame(X_C)))$adj.r.squared
+r2_imb  <- RsquareAdj(rda(Y ~ ., data = as.data.frame(X_imb)))$adj.r.squared
+
+# Pure contributions
+pure_C   <- max(0, r2_both - r2_imb)
+pure_imb <- max(0, r2_both - r2_c)
+shared   <- max(0, r2_both - pure_C - pure_imb)
+unexpl   <- max(0, 1 - r2_both)
+
+vp_df <- data.frame(
+  Source   = factor(c("C availability", "Resource imbalance", "Shared", "Unexplained"),
+                    levels = c("C availability", "Resource imbalance", "Shared", "Unexplained")),
+  Variance = c(pure_C, pure_imb, shared, unexpl) * 100
+)
+
+
+# ==============================================================================
+# Axis explained variance
+eig_rda  <- rda_model$CCA$eig
+rda1_exp <- round(eig_rda[1] / sum(eig_rda) * 100, 1)
+rda2_exp <- round(eig_rda[2] / sum(eig_rda) * 100, 1)
+
+# 5.1 Site scores and treatment centroids
+site_scores <- as.data.frame(scores(rda_model, display = "sites", scaling = 2))
+colnames(site_scores) <- c("RDA1", "RDA2")
+site_scores <- cbind(df[, c("ID", "Nadd", "Warming")], site_scores)
+
+centroid <- site_scores %>%
+  group_by(Warming, Nadd) %>%
+  summarise(RDA1_mean = mean(RDA1), RDA2_mean = mean(RDA2), .groups = "drop")
+
+# 5.2 Response variable coordinates (E availability arrows)
+resp_scores <- as.data.frame(scores(rda_model, display = "species", scaling = 2))
+colnames(resp_scores) <- c("RDA1", "RDA2")
+resp_scores$Variable  <- gsub("`", "", rownames(resp_scores)) # remove backticks
+
+# 5.3 Explanatory driver coordinates (C & Imbalance arrows)
+expl_scores <- as.data.frame(scores(rda_model, display = "bp", scaling = 2))
+colnames(expl_scores) <- c("RDA1", "RDA2")
+expl_scores$Variable  <- gsub("`", "", rownames(expl_scores)) # remove backticks
+
+# [Precise classification]
+expl_scores$Group <- ifelse(expl_scores$Variable %in% vars_C, "C availability", "Resource imbalance")
+
+# 5.4 Organize driver importance data
+anova_terms_df <- as.data.frame(anova_terms) %>%
+  filter(!is.na(F)) %>%
+  mutate(Variable = gsub("`", "", rownames(.))) %>%
+  mutate(Group = ifelse(Variable %in% vars_C, "C availability", "Resource imbalance"))
+
+# ==============================================================================
+# 6. Plotting
+# ==============================================================================
+scale_y_arrow <- 1.6 # arrow scale for the response variable (E)
+scale_x_arrow <- 2.2 # arrow scale for the drivers (C & Imbalance)
+
+# ----------------- 6.1 Triplot -----------------
+p_rda <- ggplot() +
+  geom_point(data = site_scores, aes(x = RDA1, y = RDA2, shape = Nadd, color = Warming),
+             size = 3.5, alpha = 0.2) +
+  geom_point(data = centroid, aes(x = RDA1_mean, y = RDA2_mean, shape = Nadd, color = Warming),
+             size = 6) +
+  scale_color_manual(values = c("Ambient" = "#62b1ff", "Warming" = "#ff6e6e"), name = "Warming") +
+  scale_shape_manual(values = c("N0" = 16, "N1" = 17), name = "N addition") +
+  new_scale_color() +
+  geom_segment(data = resp_scores,
+               aes(x = 0, y = 0, xend = RDA1 * scale_y_arrow, yend = RDA2 * scale_y_arrow),
+               arrow = arrow(length = unit(0.2, "cm")), color = "black", linewidth = 0.6) +
+  geom_text_repel(data = resp_scores,
+                  aes(x = RDA1 * scale_y_arrow, y = RDA2 * scale_y_arrow, label = Variable),
+                  color = "black", size = 3.2, fontface = "italic", box.padding = 0.3) +
+  geom_segment(data = expl_scores,
+               aes(x = 0, y = 0, xend = RDA1 * scale_x_arrow, yend = RDA2 * scale_x_arrow, color = Group),
+               arrow = arrow(length = unit(0.28, "cm")), linewidth = 1.1) +
+  geom_text_repel(data = expl_scores,
+                  aes(x = RDA1 * scale_x_arrow, y = RDA2 * scale_x_arrow, label = Variable, color = Group),
+                  size = 3.8, fontface = "bold", box.padding = 0.4) +
+  scale_color_manual(values = c("C availability" = "#cab198", "Resource imbalance" = "#ecaf80"), name = "Drivers") +
+  
+  geom_hline(yintercept = 0, linetype = "dotted", color = "black") +
+  geom_vline(xintercept = 0, linetype = "dotted", color = "black") +
+  labs(
+    x = paste0("RDA1 (", rda1_exp, "%)"),
+    y = paste0("RDA2 (", rda2_exp, "%)"),
+    title = paste0("Drivers of E availability (Total Adj. R² = ", round(r2_adj$adj.r.squared * 100, 1),
+                   "%, P = ", anova_global$`Pr(>F)`[1], ")")
+  ) +
+  theme_test() +
+  theme(
+    plot.title   = element_text(size = 12, face = "bold", hjust = 0.5),
+    legend.title = element_text(size = 10, face = "bold"),
+    legend.position = "right"
+  )
+
+# ----------------- 6.3 Subplot 2: driver importance (ranked by F value) -----------------
+p_f_val <- ggplot(anova_terms_df, aes(x = reorder(Variable, F), y = F, fill = Group)) +
+  geom_col(width = 0.65, show.legend = FALSE) +
+  coord_flip() +
+  geom_text(aes(label = paste0("P = ", round(`Pr(>F)`, 3))), hjust = -0.1, size = 3.2) +
+  scale_fill_manual(values = c("C availability" = "#cab198", "Resource imbalance" = "#ecaf80")) +
+  labs(x = NULL, y = "Driver Strength (Marginal F value)", title = "Importance of Individual Drivers") +
+  expand_limits(y = max(anova_terms_df$F) * 1.3) +
+  theme_test() +
+  theme(
+    plot.title = element_text(size = 11, face = "bold", hjust = 0.5),
+    axis.text.y = element_text(size = 9)
+  )
+
+final_row <- (fig2C | p_rda | p_f_val) + plot_layout(widths = c(1, 1, 1))
+
+print(final_row)
 
 # ============================================================
 # 1. Load required packages
