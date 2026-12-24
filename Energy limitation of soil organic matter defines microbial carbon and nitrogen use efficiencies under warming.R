@@ -1364,6 +1364,258 @@ p_sem <- ggplot() +
 
 print(p_sem)
 
+# 0. NUE
+# ==============================================================================
+library(openxlsx)
+library(dplyr)
+library(piecewiseSEM)
+# ==============================================================================
+# 1. 读取
+# ==============================================================================
+setwd("D:/R code/N+W")
+dat <- read.xlsx("NW_DATA.xlsx", sheet = "COR", check.names = FALSE)
+# ==============================================================================
+stopifnot(all(unique(na.omit(dat$Nadd))    %in% c("N0", "N1")))
+stopifnot(all(unique(na.omit(dat$Warming)) %in% c("Ambient", "Warming")))
+
+dat$Nadd_num    <- as.numeric(dat$Nadd    == "N1")
+dat$Warming_num <- as.numeric(dat$Warming == "Warming")
+
+# ==============================================================================
+# 3. 反向编码（确保与生态功能同向）
+# ==============================================================================
+dat$"TG-T50[SOM]_rev"         <- -1 * dat$"TG-T50[SOM]"
+dat$"SOCStab-OM./.Lab-OM_rev" <- -1 * dat$"SOCStab-OM./.Lab-OM"
+dat$"MAOCStab-OM./.Lab-OM_rev" <- -1 * dat$"MAOCStab-OM./.Lab-OM"
+dat$SOC_TN_rev                <- -1 * dat$"SOC/TN"
+dat$DOC_DON_rev                <- -1 * dat$"DOC/DON"
+dat$Ea_SOM_rev                <- -1 * dat$"Ea[SOM]"
+dat$Ea_oPOM_rev               <- -1 * dat$"Ea[oPOM]"
+dat$Ea_MAOM_rev               <- -1 * dat$"Ea[MAOM]"
+dat$TER_rev                <- -1 * dat$"TER"
+dat$"MAOC/POC_rev"                  <- -1 * dat$"MAOC/POC"
+dat$"MAOC_rev"                  <- -1 * dat$"MAOC"
+# ==============================================================================
+# 4. 统一方向 PC1 提取
+# ==============================================================================
+get_pc1 <- function(df, vars) {
+  sub_mat <- na.omit(df[, vars, drop = FALSE])
+  sub_mat[] <- lapply(sub_mat, as.numeric)
+  fit <- prcomp(sub_mat, scale. = TRUE)
+  
+  # 统一方向：让 PC1 与第一个指标正相关
+  if (cor(predict(fit, newdata = sub_mat)[, 1], sub_mat[[1]]) < 0) {
+    fit$rotation[, 1] <- -fit$rotation[, 1]
+  }
+  
+  pred <- df[, vars, drop = FALSE]
+  pred[] <- lapply(pred, as.numeric)
+  predict(fit, newdata = pred)[, 1]
+}
+class_list <- list(
+  "C_availability"   = c("MAOC", "BGB"),
+  "Energy"    = c( "Enthalpy[MAOM]", "Enthalpy[SOM]"),
+  "Stoichiometry" = c( "CN.imbalance","SOC/TN ")
+)
+
+class_list <- lapply(class_list, function(v) intersect(v, names(dat)))
+
+for (cls in names(class_list)) {
+  dat[[cls]] <- get_pc1(dat, class_list[[cls]])
+}
+
+# ==============================================================================
+# ==============================================================================
+vars_to_scale <- c("C_availability", "Energy", "Stoichiometry", "GNR", "NUE")
+dat[vars_to_scale] <- lapply(dat[vars_to_scale], function(x) as.vector(scale(as.numeric(x))))
+
+# ==============================================================================
+# 6. 建模数据
+# ==============================================================================
+model_ready_NUE <- na.omit(dat[, c("Nadd_num", "Warming_num", vars_to_scale)])
+
+cat("NUMBERS:", nrow(model_ready_NUE), "\n")
+# ==============================================================================
+# 6.  PiecewiseSEM 
+# ==============================================================================
+
+sem_model_NUE <- psem(
+  lm(C_availability ~   Nadd_num+Warming_num, data = model_ready_NUE),
+  lm(Stoichiometry  ~  C_availability+Nadd_num:Warming_num, data = model_ready_NUE),
+  lm(Energy ~  Warming_num  +Nadd_num +Stoichiometry, data = model_ready_NUE),
+  lm(GNR ~ Warming_num +  Nadd_num + Stoichiometry  , data = model_ready_NUE),
+  lm(NUE ~  Warming_num +Energy +GNR, data = model_ready_NUE)
+)
+AIC(sem_model_NUE)
+# ==============================================================================
+
+# ==============================================================================
+sem_fit_NUE <- summary(sem_model_NUE)
+
+cat("================  ================\n")
+print(sem_fit_NUE$Cstat)
+
+
+cat("\n================ (d-sep) ================\n")
+dSep(sem_model_NUE)
+
+cat("\n================ 标准化路径系数 ================\n")
+print(sem_fit_NUE$coefficients)
+sem_fit_NUE <- summary(sem_model_NUE, standardize = "range")
+# ==============================================================================
+
+# ==============================================================================
+
+# ==============================================================================
+
+# ==============================================================================
+
+library(dplyr)
+library(ggplot2)
+library(grid)
+
+# ---------- 1.  ----------
+sem_fit_NUE  <- summary(sem_model_NUE, standardize = "range")
+coef_raw <- as.data.frame(sem_fit_NUE$coefficients)
+
+bad_names <- is.na(names(coef_raw)) | names(coef_raw) == ""
+names(coef_raw)[bad_names] <- paste0("V", which(bad_names))
+
+stopifnot(all(c("Response", "Predictor", "Std.Estimate", "P.Value") %in% names(coef_raw)))
+
+path_df <- coef_raw %>%
+  subset(!is.na(Predictor) & Predictor != "(Intercept)") %>%
+  transmute(
+    from  = Predictor,
+    to    = Response,
+    beta  = Std.Estimate,
+    p_val = P.Value
+  ) %>%
+  mutate(from = dplyr::recode(from, "Nadd_num:Warming_num" = "Nadd_Warming"))
+
+path_df <- path_df %>%
+  mutate(
+    sig = ifelse(!is.na(p_val) & p_val < 0.05, TRUE, FALSE),
+    stars = case_when(
+      is.na(p_val)  ~ "",
+      p_val < 0.001 ~ "***",
+      p_val < 0.01  ~ "**",
+      p_val < 0.05  ~ "*",
+      TRUE          ~ ""
+    ),
+    line_type  = ifelse(sig, "solid", "dashed"),
+    line_color = case_when(
+      !sig     ~ "grey75",
+      beta > 0 ~ "#D73027",
+      beta < 0 ~ "#2B83BA"
+    ),
+    label = paste0(sprintf("%.2f", beta), stars)
+  )
+
+print(path_df[, c("from", "to", "beta", "p_val", "stars")])
+
+# ---------- 2. 节点坐标（NUE 的节点）----------
+node_coords <- data.frame(
+  name = c("Nadd_num", "Warming_num", "Nadd_Warming",
+           "C_availability",  "Stoichiometry","Energy",
+           "GNR", "NUE"),
+  label_name = c("N addition", "Warming", "Nadd × Warming",
+                 "C availability",  "Stoichiometry","Energy",
+                 "GNR", "NUE"),
+  x = c( 1.0,  1.0,  1.0,    3.2,  3.2,  3.2,      5.4,    7.4 ),
+  y = c( 2.0,  1.0,  5.2,    5.2,  3.2,  1.2,      3.5,    3.2 ),
+  stringsAsFactors = FALSE
+)
+
+# ---- R2：先转数值，再按 Response 匹配 ----
+r2_raw <- as.data.frame(sem_fit_NUE$R2)
+resp_col <- intersect(c("Response", "response"), names(r2_raw))[1]
+r2_col   <- grep("R\\.?squared|R2", names(r2_raw), value = TRUE)[1]
+if (is.na(resp_col) || is.na(r2_col)) {
+  stop("unfinding Response or R.squared , names(sem_fit_NUE$R2) ")
+}
+r2_raw$R.squared <- as.numeric(as.character(r2_raw[[r2_col]]))
+r2_vec <- setNames(r2_raw$R.squared, r2_raw[[resp_col]])
+
+node_coords$r2 <- as.numeric(r2_vec[node_coords$name])
+
+node_coords$label <- ifelse(
+  is.na(node_coords$r2) | node_coords$r2 == 0,
+  node_coords$label_name,
+  paste0(node_coords$label_name, "\n(R²=", sprintf("%.2f", node_coords$r2), ")")
+)
+
+print(node_coords[, c("name", "r2", "label")])
+
+# ---------- 3. ----------
+edges <- path_df %>%
+  filter(from %in% node_coords$name & to %in% node_coords$name) %>%
+  left_join(node_coords %>% dplyr::select(name, x_start = x, y_start = y),
+            by = c("from" = "name")) %>%
+  left_join(node_coords %>% dplyr::select(name, x_end = x, y_end = y),
+            by = c("to" = "name")) %>%
+  mutate(
+    dx = x_end - x_start,
+    dy = y_end - y_start,
+    dist = sqrt(dx^2 + dy^2),
+    x_from = x_start + 0.38 * (dx / dist),
+    y_from = y_start + 0.26 * (dy / dist),
+    x_to   = x_end - 0.38 * (dx / dist),
+    y_to   = y_end - 0.26 * (dy / dist),
+    x_mid = (x_from + x_to) / 2,
+    y_mid = (y_from + y_to) / 2
+  )
+
+# ---------- 4. Fisher's C ----------
+cstat <- as.data.frame(sem_fit_NUE$Cstat)
+fisher_txt <- sprintf(
+  "Fisher's C = %.2f, df = %.0f, P = %.3f",
+  cstat$Fisher.C[1], cstat$df[1], cstat$P.Value[1]
+)
+
+# ---------- 5.----------
+p_sem <- ggplot() +
+  geom_segment(
+    data = edges,
+    aes(x = x_from, y = y_from, xend = x_to, yend = y_to,
+        linetype = line_type, color = line_color, linewidth = abs(beta)),
+    arrow = arrow(length = unit(0.22, "cm"), type = "closed")
+  ) +
+  geom_label(
+    data = edges,
+    aes(x = x_mid, y = y_mid, label = label, color = line_color),
+    size = 3.3, fontface = "bold", fill = "white",
+    linewidth = 0, label.padding = unit(0.12, "lines")
+  ) +
+  geom_label(
+    data = node_coords,
+    aes(x = x, y = y, label = label),
+    size = 4, fontface = "bold", color = "black", fill = "#F8F9FA",
+    label.padding = unit(0.45, "lines"), linewidth = 0.6
+  ) +
+  scale_linewidth_continuous(range = c(0.7, 2.3), guide = "none") +
+  scale_linetype_identity() +
+  scale_color_identity() +
+  scale_x_continuous(limits = c(0.4, 7.6)) +
+  scale_y_continuous(limits = c(0.4, 5.8)) +
+  labs(
+    title = "Structural Equation Model for Microbial NUE Regulation",
+    subtitle = paste0(
+      "Standardized path coefficients; ",
+      "Solid Red: Sig. Positive, Solid Blue: Sig. Negative, ",
+      "Dashed Grey: Non-sig (* P < 0.05, ** P < 0.01, *** P < 0.001)\n",
+      fisher_txt
+    )
+  ) +
+  theme_void() +
+  theme(
+    plot.title = element_text(hjust = 0.5, face = "bold", size = 15),
+    plot.subtitle = element_text(hjust = 0.5, size = 10, color = "grey40",
+                                 margin = margin(b = 15)),
+    plot.margin = margin(15, 15, 15, 15)
+  )
+
+print(p_sem)
 
 
 ################################################################## FIG4
